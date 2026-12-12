@@ -102,11 +102,12 @@ jobs:
         if: steps.plan.outputs.build == 'true'
         env:
           COMMIT: ${{ steps.plan.outputs.commit }}
-          CCACHE_DIR: ${{ env.HOME }}/.cache/ccache
           CCACHE_MAXSIZE: 4G
           CCACHE_COMPRESS: "1"
         run: |
           set +e
+          export CCACHE_DIR="$HOME/.cache/ccache"
+          mkdir -p "$CCACHE_DIR"
           chmod +x ./build.sh
           ./build.sh "$COMMIT" out
           code=$?
