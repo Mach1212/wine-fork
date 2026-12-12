@@ -275,11 +275,65 @@ static int check_riched20_table_clip(void)
     return 0;
 }
 
+static BOOL is_above(HWND a, HWND b)
+{
+    HWND h;
+    for (h = GetWindow(a, GW_HWNDNEXT); h; h = GetWindow(h, GW_HWNDNEXT))
+        if (h == b) return TRUE;
+    return FALSE;
+}
+
+static int check_activate_zorder(void)
+{
+    HWND w1, w2, owned;
+    int rc = 0;
+
+    w1 = CreateWindowExA(0, "Static", "w1", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                         20, 20, 300, 200, NULL, NULL, NULL, NULL);
+    owned = CreateWindowExA(0, "Static", "owned", WS_POPUP | WS_CAPTION | WS_VISIBLE,
+                            40, 40, 200, 120, w1, NULL, NULL, NULL);
+    w2 = CreateWindowExA(0, "Static", "w2", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                         60, 60, 300, 200, NULL, NULL, NULL, NULL);
+    if (!w1 || !owned || !w2)
+    {
+        fprintf(stderr, "FAIL: cannot create test windows for Z-order check\n");
+        return 1;
+    }
+
+    SetForegroundWindow(w2);
+    if (!is_above(w2, w1))
+    {
+        fprintf(stderr, "FAIL: activating w2 did not raise w2 above w1\n");
+        rc = 1;
+    }
+
+    SetForegroundWindow(w1);
+    if (!is_above(owned, w1) || !is_above(w1, w2))
+    {
+        fprintf(stderr, "FAIL: activating w1 did not keep owned above w1 and w1 above w2\n");
+        rc = 1;
+    }
+
+    SetForegroundWindow(w2);
+    if (!is_above(w2, w1))
+    {
+        fprintf(stderr, "FAIL: re-activating w2 did not raise w2 back above w1\n");
+        rc = 1;
+    }
+
+    DestroyWindow(owned);
+    DestroyWindow(w2);
+    DestroyWindow(w1);
+    if (!rc) printf("PASS: activated windows raise in Z-order while keeping owned windows above owner\n");
+    return rc;
+}
+
 int main(void)
 {
     int rc = 0;
     rc |= check_winhlp32_resources();
     rc |= check_riched20_table_clip();
+    rc |= check_activate_zorder();
     return rc;
 }
 CEOF

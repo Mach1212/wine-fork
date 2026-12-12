@@ -1,0 +1,80 @@
+diff --git a/dlls/user32/winhelp.c b/dlls/user32/winhelp.c
+index b689cff..419fcfe 100644
+--- a/dlls/user32/winhelp.c
++++ b/dlls/user32/winhelp.c
+@@ -28,6 +28,7 @@
+ #include "winbase.h"
+ #include "wingdi.h"
+ #include "winuser.h"
++#include "ntuser.h"
+ #include "winnls.h"
+ #include "wine/debug.h"
+ 
+@@ -155,6 +156,13 @@ BOOL WINAPI WinHelpA( HWND hWnd, LPCSTR lpHelpFile, UINT wCommand, ULONG_PTR dwD
+ 
+     ret = SendMessageA(hDest, WM_COPYDATA, (WPARAM)hWnd, (LPARAM)&cds);
+     HeapFree(GetProcessHeap(), 0, lpwh);
++    if (ret && wCommand != HELP_QUIT && wCommand != HELP_SETCONTENTS && wCommand != HELP_SETWINPOS &&
++        IsWindow(hDest) && IsWindowVisible(hDest))
++    {
++        HWND target = GetLastActivePopup(hDest);
++        if (!target || !IsWindowVisible(target)) target = hDest;
++        NtUserSetForegroundWindow(target);
++    }
+     return ret;
+ }
+ 
+diff --git a/programs/winhlp32/winhelp.c b/programs/winhlp32/winhelp.c
+index 304231d..14f84e4 100644
+--- a/programs/winhlp32/winhelp.c
++++ b/programs/winhlp32/winhelp.c
+@@ -689,6 +689,26 @@ static LRESULT CALLBACK WINHELP_RicheditWndProc(HWND hWnd, UINT msg,
+     }
+ }
+ 
++static void WINHELP_BringWindowToFront(HWND hWnd, int nCmdShow)
++{
++    HWND target;
++
++    if (!hWnd || !IsWindow(hWnd) || nCmdShow == SW_HIDE) return;
++    if (IsIconic(hWnd))
++        ShowWindow(hWnd, SW_RESTORE);
++    else if (!IsWindowVisible(hWnd))
++        ShowWindow(hWnd, nCmdShow);
++
++    if (nCmdShow == SW_SHOWNOACTIVATE || nCmdShow == SW_SHOWNA ||
++        nCmdShow == SW_SHOWMINNOACTIVE || nCmdShow == SW_MINIMIZE)
++        return;
++
++    SetWindowPos(hWnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
++    target = GetLastActivePopup(hWnd);
++    if (!target || !IsWindowVisible(target)) target = hWnd;
++    SetForegroundWindow(target);
++}
++
+ /***********************************************************************
+  *
+  *           WINHELP_CreateHelpWindow
+@@ -713,8 +733,9 @@ BOOL WINHELP_CreateHelpWindow(WINHELP_WNDPAGE* wpage, int nCmdShow, BOOL remembe
+                 {
+                     /* see #22979, some hlp files have a macro (run at page opening), which
+                      * jumps to the very same page
+-                     * Exit gracefully in that case
++                     * Exit gracefully in that case, still bringing an already-open window forward.
+                      */
++                    WINHELP_BringWindowToFront(win->hMainWnd, nCmdShow);
+                     return TRUE;
+                 }
+                 WINHELP_DeleteButtons(win);
+@@ -864,7 +885,10 @@ BOOL WINHELP_CreateHelpWindow(WINHELP_WNDPAGE* wpage, int nCmdShow, BOOL remembe
+     {
+         WINHELP_SetupText(hTextWnd, win, wpage->relative);
+         WINHELP_LayoutMainWindow(win);
+-        ShowWindow(win->hMainWnd, nCmdShow);
++        if (bReUsed)
++            WINHELP_BringWindowToFront(win->hMainWnd, nCmdShow);
++        else
++            ShowWindow(win->hMainWnd, nCmdShow);
+     }
+ 
+     return TRUE;

@@ -1,0 +1,107 @@
+diff --git a/dlls/win32u/input.c b/dlls/win32u/input.c
+index df09c34..0a5b089 100644
+--- a/dlls/win32u/input.c
++++ b/dlls/win32u/input.c
+@@ -2115,6 +2115,17 @@ static HWND set_focus_window( HWND hwnd )
+     return previous;
+ }
+ 
++static void raise_active_window( HWND hwnd )
++{
++    DWORD style;
++
++    if (!hwnd || is_desktop_window( hwnd )) return;
++    style = get_window_long( hwnd, GWL_STYLE );
++    if ((style & WS_VISIBLE) && (style & (WS_CHILD | WS_POPUP)) != WS_CHILD)
++        NtUserSetWindowPos( hwnd, HWND_TOP, 0, 0, 0, 0,
++                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE );
++}
++
+ /*******************************************************************
+  *		set_active_window
+  */
+@@ -2131,6 +2142,7 @@ BOOL set_active_window( HWND hwnd, HWND *prev, BOOL mouse, BOOL focus, DWORD new
+     if (previous == hwnd)
+     {
+         if (prev) *prev = hwnd;
++        if (hwnd && hwnd == NtUserGetForegroundWindow()) raise_active_window( hwnd );
+         goto done;
+     }
+ 
+@@ -2155,7 +2167,11 @@ BOOL set_active_window( HWND hwnd, HWND *prev, BOOL mouse, BOOL focus, DWORD new
+     SERVER_END_REQ;
+     if (!ret) return FALSE;
+     if (prev) *prev = previous;
+-    if (previous == hwnd) goto done;
++    if (previous == hwnd)
++    {
++        if (hwnd && hwnd == NtUserGetForegroundWindow()) raise_active_window( hwnd );
++        goto done;
++    }
+ 
+     if (hwnd)
+     {
+@@ -2166,6 +2182,9 @@ BOOL set_active_window( HWND hwnd, HWND *prev, BOOL mouse, BOOL focus, DWORD new
+             send_message_timeout( HWND_BROADCAST, WM_PALETTEISCHANGING, (WPARAM)hwnd, 0,
+                                   SMTO_ABORTIFHUNG, 2000, FALSE );
+         if (!is_window(hwnd)) return FALSE;
++
++        raise_active_window( hwnd );
++        if (!is_window(hwnd)) return FALSE;
+     }
+ 
+     old_thread = previous ? get_window_thread( previous, NULL ) : 0;
+diff --git a/dlls/win32u/message.c b/dlls/win32u/message.c
+index f974ccb..c8f2a99 100644
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -2811,6 +2811,24 @@ static BOOL process_mouse_message( MSG *msg, UINT hw_id, ULONG_PTR extra_info, H
+ 
+     if ((hittest == HTERROR) || (hittest == HTNOWHERE))
+     {
++        if (hittest == HTERROR && remove && !info.hwndCapture &&
++            (msg->message == WM_LBUTTONDOWN || msg->message == WM_RBUTTONDOWN ||
++             msg->message == WM_MBUTTONDOWN || msg->message == WM_XBUTTONDOWN))
++        {
++            HWND top = NtUserGetAncestor( msg->hwnd, GA_ROOT );
++            if (top && !is_desktop_window( top ) && !is_window_enabled( top ))
++            {
++                HWND popup = get_last_active_popup( top );
++                if (!popup || popup == top || !is_window_visible( popup ) || !is_window_enabled( popup ))
++                    popup = get_window_relative( top, GW_ENABLEDPOPUP );
++                if (popup && popup != top)
++                {
++                    NtUserSetWindowPos( top, HWND_TOP, 0, 0, 0, 0,
++                                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE );
++                    set_foreground_window( popup, TRUE, FALSE );
++                }
++            }
++        }
+         send_message( msg->hwnd, WM_SETCURSOR, (WPARAM)msg->hwnd, MAKELONG( hittest, msg->message ));
+         accept_hardware_message( hw_id );
+         return FALSE;
+diff --git a/dlls/win32u/win32u_private.h b/dlls/win32u/win32u_private.h
+index 67bd497..13b6b3e 100644
+--- a/dlls/win32u/win32u_private.h
++++ b/dlls/win32u/win32u_private.h
+@@ -325,6 +325,7 @@ extern BOOL is_zoomed( HWND hwnd );
+ extern BOOL set_window_pixel_format( HWND hwnd, int format, BOOL internal );
+ extern int get_window_pixel_format( HWND hwnd );
+ extern DWORD get_window_long( HWND hwnd, INT offset );
++extern HWND get_last_active_popup( HWND hwnd );
+ extern UINT get_window_fnid( HWND hwnd );
+ extern ULONG_PTR get_window_long_ptr( HWND hwnd, INT offset, BOOL ansi );
+ extern BOOL get_window_placement( HWND hwnd, WINDOWPLACEMENT *placement );
+diff --git a/dlls/win32u/window.c b/dlls/win32u/window.c
+index b823cc2..bdf4884 100644
+--- a/dlls/win32u/window.c
++++ b/dlls/win32u/window.c
+@@ -1274,7 +1274,7 @@ UINT get_dpi_for_window( HWND hwnd )
+ }
+ 
+ /* see GetLastActivePopup */
+-static HWND get_last_active_popup( HWND hwnd )
++HWND get_last_active_popup( HWND hwnd )
+ {
+     HWND retval = hwnd;
+ 

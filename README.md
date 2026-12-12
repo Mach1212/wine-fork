@@ -25,11 +25,17 @@ Stars! session image and automatically rolls new builds out to Stars! pods.
   `WM_CTLCOLOR` handler into a 32-bit `HBRUSH`, discarding garbage in the upper 16 bits (`DX`).
 - `patches/user16-dialog-bold-font/`: Use `FW_BOLD` for 16-bit `DS_SETFONT` dialogs, matching
   Windows 3.1 dialog text and base-unit layout.
+- `patches/win32u-activate-zorder/`: Raise activated visible top-level windows in Win32 Z-order
+  (preserving owned popups above their owner via `swp_owner_popups`) and bring a disabled window's
+  modal popup to the front when the disabled owner is clicked.
 - `patches/winex11-unmanaged-zorder/`: Preserve Win32 Z-order for unmanaged (virtual desktop)
   windows when restacking or focusing, and do not suppress repeat raises when an earlier raise was
   a no-op. Keeps owned reports, topmost windows, popup menus, and drop-down lists in front.
 - `patches/win32u-mono-glyph-metrics/`: Measure text with FreeType's monochrome hinting target
   when font smoothing is off (`GGO_BITMAP`), so text wrapping matches unsmoothed rendering.
+- `patches/winhelp-bring-to-front/`: Restore and raise an already-open `winhlp32` window (and any
+  active modal dialog owned by it) when `WinHelp` is called again, including for the same topic,
+  and transfer foreground activation from the calling process.
 - `patches/winhelp-search-app-dir/`: Resolve relative `.hlp` file names beside the calling 16-bit
   or 32-bit executable when not found in the current folder or on `PATH`.
 - `patches/riched20-table-cell-decoration-clip/`: Clip `PFM_SPACEBEFORE` and `PFM_SPACEAFTER`
