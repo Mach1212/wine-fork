@@ -1,0 +1,165 @@
+name: Follow upstream Wine
+
+# Every 24 hours, check wine-mirror/wine master. When upstream has moved or patches/build.sh
+# changed since the last try, apply patches/, build a Linux x86_64 Wine WoW64 archive (build.sh),
+# verify it headlessly, and publish it as a GitHub Release.
+on:
+  schedule:
+    - cron: "17 4 * * *"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Upstream commit SHA to build. Empty: wine-mirror/wine master HEAD."
+        required: false
+        default: ""
+      again:
+        description: "Build even if this commit and patch set are already on record."
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: follow-upstream
+  cancel-in-progress: false
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  UPSTREAM: wine-mirror/wine
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Which upstream commit, and whether it is on record already
+        id: plan
+        env:
+          REF_INPUT: ${{ inputs.ref }}
+          AGAIN: ${{ inputs.again }}
+        run: |
+          set -euo pipefail
+          head_sha=$(gh api "repos/$UPSTREAM/commits/master" --jq .sha)
+          commit=${REF_INPUT:-$head_sha}
+          if ! [[ $commit =~ ^[0-9a-f]{40}$ ]]; then
+            commit=$(gh api "repos/$UPSTREAM/commits/$commit" --jq .sha)
+          fi
+          short=${commit:0:7}
+          version=$(curl -fsSL "https://raw.githubusercontent.com/$UPSTREAM/$commit/VERSION" |
+            sed -n 's/^Wine version //p' | tr -cd 'A-Za-z0-9._-')
+          [ -n "$version" ] || { echo "Could not read VERSION at $commit" >&2; exit 1; }
+          prefix="wine-${version}-g${short}-stars."
+          key=$(git rev-parse HEAD:patches HEAD:build.sh | sha256sum | cut -c1-16)
+          builds=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate |
+            jq -r --arg prefix "$prefix" --arg key "build-key: $key" '
+              .[] | select(.tag_name | startswith($prefix)) |
+              (.tag_name | ltrimstr($prefix) | select(test("^[0-9]+$"))) as $number |
+              "\($number) \((.body // "") | split("\n") | index($key) != null)"')
+          if [ "$AGAIN" != true ] && grep -q ' true$' <<< "$builds"; then
+            echo "Upstream $short ($version) is already on record with this patch set."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          last=$(cut -d ' ' -f 1 <<< "$builds" | sort -n | tail -n 1)
+          {
+            echo "build=true"
+            echo "commit=$commit"
+            echo "short=$short"
+            echo "version=$version"
+            echo "name=${prefix}$((${last:-0} + 1))"
+            echo "key=$key"
+            echo "latest=$([ "$commit" = "$head_sha" ] && echo true || echo false)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Install Wine WoW64 build dependencies
+        if: steps.plan.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bison flex fontforge pkg-config perl make ccache xvfb \
+            gcc-mingw-w64-i686 gcc-mingw-w64-x86-64 \
+            libfreetype-dev libfontconfig-dev libunwind-dev \
+            libx11-dev libxext-dev libxrender-dev libxrandr-dev \
+            libxfixes-dev libxcursor-dev libxi-dev libxcomposite-dev \
+            libxxf86vm-dev libxinerama-dev
+
+      - name: Restore ccache
+        if: steps.plan.outputs.build == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-wine-${{ runner.os }}-${{ steps.plan.outputs.short }}-${{ steps.plan.outputs.key }}
+          restore-keys: |
+            ccache-wine-${{ runner.os }}-
+
+      - name: Build and verify Wine WoW64
+        id: build
+        if: steps.plan.outputs.build == 'true'
+        env:
+          COMMIT: ${{ steps.plan.outputs.commit }}
+          CCACHE_DIR: ${{ env.HOME }}/.cache/ccache
+          CCACHE_MAXSIZE: 4G
+          CCACHE_COMPRESS: "1"
+        run: |
+          set +e
+          chmod +x ./build.sh
+          ./build.sh "$COMMIT" out
+          code=$?
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          exit "$code"
+
+      # A build that does not stand fails once, records a draft so later daily runs do not repeat
+      # the same failure until patches/ or build.sh change, and opens an issue assigned to the owner.
+      - name: Remember an upstream commit that does not stand
+        if: failure() && steps.build.outputs.code != ''
+        env:
+          NAME: ${{ steps.plan.outputs.name }}
+          SHORT: ${{ steps.plan.outputs.short }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          KEY: ${{ steps.plan.outputs.key }}
+          CODE: ${{ steps.build.outputs.code }}
+        run: |
+          set -euo pipefail
+          run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+          if [ "$CODE" = 3 ]; then why="a patch does not fit"; else why="the build or checks fail"; fi
+          gh release create "$NAME" --draft --target "$GITHUB_SHA" \
+            --title "Wine $VERSION ($SHORT): $why" \
+            --notes "No build: $why with upstream commit $SHORT. The run that says which: $run
+
+          build-key: $KEY"
+          gh issue create --assignee "$GITHUB_REPOSITORY_OWNER" \
+            --title "Upstream Wine $VERSION ($SHORT) was not merged: $why" \
+            --body "There is no build for upstream Wine \`$SHORT\` ($VERSION): $why. The run: $run
+
+          Earlier builds stay as they are. When \`patches/\` or \`build.sh\` changes, the workflow tries again." ||
+            echo "::warning::the issue could not be opened"
+
+      - name: Publish release
+        if: steps.plan.outputs.build == 'true'
+        env:
+          NAME: ${{ steps.plan.outputs.name }}
+          SHORT: ${{ steps.plan.outputs.short }}
+          VERSION: ${{ steps.plan.outputs.version }}
+          KEY: ${{ steps.plan.outputs.key }}
+          LATEST: ${{ steps.plan.outputs.latest }}
+        run: |
+          set -euo pipefail
+          printf '\nbuild-key: %s\n' "$KEY" >> out/notes.md
+          gh release create "$NAME" out/wine-wow64-linux-x86_64.tar.xz out/SHA256SUMS \
+            --target "$GITHUB_SHA" \
+            --title "Wine $VERSION ($SHORT), build ${NAME##*.}" \
+            --notes-file out/notes.md \
+            --latest="$LATEST"
+          # The list of builds; its commits also keep GitHub from switching the schedule off.
+          echo "- $(date -u +%F) [$NAME]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$NAME)" >> builds.md
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add builds.md
+          git commit --quiet -m "build $NAME"
+          git pull --quiet --rebase
+          git push --quiet

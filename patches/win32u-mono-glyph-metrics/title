@@ -1,0 +1,1 @@
+win32u: measure glyphs with monochrome hinting when font smoothing is off

@@ -1,0 +1,154 @@
+diff --git a/dlls/winex11.drv/event.c b/dlls/winex11.drv/event.c
+index bac8b4a..9d263eb 100644
+--- a/dlls/winex11.drv/event.c
++++ b/dlls/winex11.drv/event.c
+@@ -478,8 +478,17 @@ static void set_input_focus( struct x11drv_win_data *data )
+         timestamp = CurrentTime;
+ 
+     /* Set X focus and install colormap */
+-    changes.stack_mode = Above;
+-    XConfigureWindow( data->display, data->whole_window, CWStackMode, &changes );
++    if (!data->managed && !data->parent && data->whole_window != root_window &&
++        (changes.sibling = get_prev_sibling_window( data->hwnd )))
++    {
++        changes.stack_mode = Below;
++        XConfigureWindow( data->display, data->whole_window, CWSibling | CWStackMode, &changes );
++    }
++    else
++    {
++        changes.stack_mode = Above;
++        XConfigureWindow( data->display, data->whole_window, CWStackMode, &changes );
++    }
+ 
+     if (data->embedder)
+         xembed_request_focus( data->display, data->embedder, timestamp );
+diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
+index 1411401..00f9984 100644
+--- a/dlls/winex11.drv/window.c
++++ b/dlls/winex11.drv/window.c
+@@ -1424,7 +1424,22 @@ void window_clear_padding( struct x11drv_win_data *data )
+     }
+ }
+ 
+-static void window_set_config( struct x11drv_win_data *data, RECT rect, BOOL above )
++Window get_prev_sibling_window( HWND hwnd )
++{
++    HWND prev = NtUserGetWindowRelative( hwnd, GW_HWNDPREV );
++    while (prev)
++    {
++        if (NtUserGetWindowLongW( prev, GWL_STYLE ) & WS_VISIBLE)
++        {
++            Window win = X11DRV_get_whole_window( prev );
++            if (win && win != root_window) return win;
++        }
++        prev = NtUserGetWindowRelative( prev, GW_HWNDPREV );
++    }
++    return 0;
++}
++
++static void window_set_config( struct x11drv_win_data *data, RECT rect, BOOL above, Window sibling )
+ {
+     const RECT *old_rect = &data->pending_state.rect;
+     BOOL old_above = data->pending_state.above;
+@@ -1442,7 +1457,7 @@ static void window_set_config( struct x11drv_win_data *data, RECT rect, BOOL abo
+     data->desired_state.above = above;
+     if (data->state_locks) return; /* win32 state is being updated, delay the change */
+     if (!data->whole_window) return; /* no window, nothing to update */
+-    if (EqualRect( old_rect, new_rect ) && (old_above || !above || data->managed)) return; /* rects are the same, no need to be raised, nothing to update */
++    if (EqualRect( old_rect, new_rect ) && !sibling && (old_above || !above || data->managed)) return; /* rects are the same, no need to be raised, nothing to update */
+     if (window_needs_config_change_delay( data ))
+     {
+         TRACE( "window %p/%lx is updating _NET_WM_STATE/_MOTIF_WM_HINTS, delaying request\n", data->hwnd, data->whole_window );
+@@ -1478,17 +1493,24 @@ static void window_set_config( struct x11drv_win_data *data, RECT rect, BOOL abo
+         OffsetRect( new_rect, old_rect->left - new_rect->left, old_rect->top - new_rect->top );
+     }
+ 
+-    if (above)
++    if (sibling)
++    {
++        changes.sibling = sibling;
++        changes.stack_mode = Below;
++        mask |= CWSibling | CWStackMode;
++    }
++    else if (above)
+     {
+         changes.stack_mode = Above;
+         mask |= CWStackMode;
+     }
+ 
+     data->pending_state.rect = *new_rect;
+-    data->pending_state.above = above;
++    data->pending_state.above = data->managed ? above : FALSE;
+     data->configure_serial = NextRequest( data->display );
+-    TRACE( "window %p/%lx, requesting config %s mask %#x above %u, serial %lu\n", data->hwnd, data->whole_window,
+-           wine_dbgstr_rect(new_rect), mask, above, data->configure_serial );
++    TRACE( "window %p/%lx, requesting config %s mask %#x above %u sibling %lx, serial %lu\n",
++           data->hwnd, data->whole_window, wine_dbgstr_rect(new_rect), mask, above, sibling,
++           data->configure_serial );
+     XReconfigureWMWindow( data->display, data->whole_window, data->vis.screen, mask, &changes );
+ 
+     if (mask & (CWWidth | CWHeight)) window_clear_padding( data );
+@@ -1816,7 +1838,7 @@ static void window_request_desired_state( struct x11drv_win_data *data )
+     window_set_net_wm_state( data, data->desired_state.net_wm_state );
+     window_set_net_wm_fullscreen_monitors( data, &data->desired_state.monitors );
+     window_set_mwm_hints( data, &data->desired_state.mwm_hints );
+-    window_set_config( data, data->desired_state.rect, FALSE );
++    window_set_config( data, data->desired_state.rect, FALSE, 0 );
+ }
+ 
+ /***********************************************************************
+@@ -2167,18 +2189,27 @@ static void sync_window_position( struct x11drv_win_data *data, UINT swp_flags,
+     DWORD ex_style = NtUserGetWindowLongW( data->hwnd, GWL_EXSTYLE );
+     RECT new_rect, window_rect;
+     BOOL above = FALSE;
++    Window sibling = 0;
+ 
+     if (data->managed && ((style & WS_MINIMIZE) || data->desired_state.wm_state == IconicState)) return;
+ 
+     if (!(swp_flags & SWP_NOZORDER) || (swp_flags & SWP_SHOWWINDOW))
+     {
+         /* find window that this one must be after */
+-        HWND prev = NtUserGetWindowRelative( data->hwnd, GW_HWNDPREV );
+-        while (prev && !(NtUserGetWindowLongW( prev, GWL_STYLE ) & WS_VISIBLE))
+-            prev = NtUserGetWindowRelative( prev, GW_HWNDPREV );
+-        if (!prev) above = TRUE;  /* top child */
+-        /* should use stack_mode Below but most window managers don't get it right */
+-        /* and Above with a sibling doesn't work so well either, so we ignore it */
++        if (!data->managed && !data->parent && data->whole_window != root_window)
++        {
++            sibling = get_prev_sibling_window( data->hwnd );
++            if (!sibling) above = TRUE;
++        }
++        else
++        {
++            HWND prev = NtUserGetWindowRelative( data->hwnd, GW_HWNDPREV );
++            while (prev && !(NtUserGetWindowLongW( prev, GWL_STYLE ) & WS_VISIBLE))
++                prev = NtUserGetWindowRelative( prev, GW_HWNDPREV );
++            if (!prev) above = TRUE;  /* top child */
++            /* should use stack_mode Below but most window managers don't get it right */
++            /* and Above with a sibling doesn't work so well either, so we ignore it */
++        }
+     }
+ 
+     set_size_hints( data, style );
+@@ -2192,7 +2223,7 @@ static void sync_window_position( struct x11drv_win_data *data, UINT swp_flags,
+     if (data->is_offscreen) OffsetRect( &new_rect, window_rect.left - old_rects->window.left,
+                                         window_rect.top - old_rects->window.top );
+ 
+-    window_set_config( data, new_rect, above );
++    window_set_config( data, new_rect, above, sibling );
+ }
+ 
+ 
+diff --git a/dlls/winex11.drv/x11drv.h b/dlls/winex11.drv/x11drv.h
+index b1d058f..a52c668 100644
+--- a/dlls/winex11.drv/x11drv.h
++++ b/dlls/winex11.drv/x11drv.h
+@@ -719,6 +719,7 @@ extern struct x11drv_win_data *get_win_data( HWND hwnd );
+ extern void release_win_data( struct x11drv_win_data *data );
+ extern void set_window_parent( struct x11drv_win_data *data, Window parent );
+ extern Window X11DRV_get_whole_window( HWND hwnd );
++extern Window get_prev_sibling_window( HWND hwnd );
+ extern Window get_dummy_parent(void);
+ 
+ extern BOOL window_is_reparenting( HWND hwnd );

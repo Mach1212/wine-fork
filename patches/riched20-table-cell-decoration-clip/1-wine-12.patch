@@ -1,0 +1,59 @@
+diff --git a/dlls/riched20/paint.c b/dlls/riched20/paint.c
+index adeb33d..2acb0f0 100644
+--- a/dlls/riched20/paint.c
++++ b/dlls/riched20/paint.c
+@@ -556,12 +556,32 @@ int ME_GetParaBorderWidth(const ME_Context* c, int flags)
+ static void ME_DrawParaDecoration(ME_Context* c, ME_Paragraph* para, int y, RECT* bounds)
+ {
+   int           idx, border_width, top_border, bottom_border;
++  int           left = c->rcView.left, right = c->rcView.right;
++  ME_Cell      *cell;
+   RECT          rc;
+   BOOL          hasParaBorder;
+ 
+   SetRectEmpty(bounds);
+   if (!(para->fmt.dwMask & (PFM_BORDER | PFM_SPACEBEFORE | PFM_SPACEAFTER))) return;
+ 
++  if ((cell = para_cell( para )))
++  {
++    left = c->pt.x + cell->pt.x;
++    right = left + cell->nWidth;
++  }
++  if (para->nFlags & MEPF_ROWSTART)
++  {
++    cell = table_row_first_cell( para );
++    left = c->rcView.left;
++    right = c->pt.x + cell->pt.x;
++  }
++  else if (para->nFlags & MEPF_ROWEND)
++  {
++    cell = table_row_end_cell( para );
++    left = c->pt.x + cell->pt.x + cell->nWidth;
++    right = c->rcView.right;
++  }
++
+   border_width = top_border = bottom_border = 0;
+   idx = (para->fmt.wBorders >> 8) & 0xF;
+   hasParaBorder = (!(c->editor->bEmulateVersion10 &&
+@@ -608,8 +628,8 @@ static void ME_DrawParaDecoration(ME_Context* c, ME_Paragraph* para, int y, RECT
+     bounds->top = ME_twips2pointsY(c, para->fmt.dySpaceBefore);
+     if (editor_opaque( c->editor ))
+     {
+-      rc.left = c->rcView.left;
+-      rc.right = c->rcView.right;
++      rc.left = left;
++      rc.right = right;
+       rc.top = y;
+       rc.bottom = y + bounds->top + top_border;
+       PatBlt(c->hDC, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, PATCOPY);
+@@ -621,8 +641,8 @@ static void ME_DrawParaDecoration(ME_Context* c, ME_Paragraph* para, int y, RECT
+     bounds->bottom = ME_twips2pointsY(c, para->fmt.dySpaceAfter);
+     if (editor_opaque( c->editor ))
+     {
+-      rc.left = c->rcView.left;
+-      rc.right = c->rcView.right;
++      rc.left = left;
++      rc.right = right;
+       rc.bottom = y + para->nHeight;
+       rc.top = rc.bottom - bounds->bottom - bottom_border;
+       PatBlt(c->hDC, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top, PATCOPY);

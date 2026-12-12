@@ -1,0 +1,86 @@
+diff --git a/dlls/krnl386.exe16/krnl386.exe16.spec b/dlls/krnl386.exe16/krnl386.exe16.spec
+index d98e136..a1d45d2 100644
+--- a/dlls/krnl386.exe16/krnl386.exe16.spec
++++ b/dlls/krnl386.exe16/krnl386.exe16.spec
+@@ -708,6 +708,7 @@
+ @ stdcall -arch=win32 GetExePtr(long)
+ @ stdcall -arch=win32 GetExeVersion16()
+ @ stdcall -arch=win32 GetExpWinVer16(long)
++@ stdcall -arch=win32 GetModuleFileName16(long ptr long)
+ @ stdcall -arch=win32 GetModuleHandle16(str)
+ @ stdcall -arch=win32 GetSelectorBase(long)
+ @ stdcall -arch=win32 GetSelectorLimit16(long)
+diff --git a/dlls/user.exe16/user.c b/dlls/user.exe16/user.c
+index 45b473d..f979617 100644
+--- a/dlls/user.exe16/user.c
++++ b/dlls/user.exe16/user.c
+@@ -1157,6 +1157,32 @@ BOOL16 WINAPI WinHelp16( HWND16 hWnd, LPCSTR lpHelpFile, UINT16 wCommand,
+ {
+     BOOL ret;
+     DWORD mutex_count;
++    char resolved[MAX_PATH + 64];
++
++    if (lpHelpFile && lpHelpFile[0])
++    {
++        const char *gt = strchr( lpHelpFile, '>' );
++        size_t flen = gt ? (size_t)(gt - lpHelpFile) : strlen( lpHelpFile );
++        if (flen > 0 && flen < MAX_PATH && !memchr( lpHelpFile, '\\', flen ) &&
++            !memchr( lpHelpFile, '/', flen ) && !memchr( lpHelpFile, ':', flen ))
++        {
++            char name[MAX_PATH], dir[MAX_PATH], *slash;
++            memcpy( name, lpHelpFile, flen );
++            name[flen] = 0;
++            if (!SearchPathA( NULL, name, ".hlp", sizeof(resolved), resolved, NULL ) &&
++                GetCurrentTask() && GetModuleFileName16( GetCurrentTask(), dir, sizeof(dir) ) &&
++                (slash = strrchr( dir, '\\' )))
++            {
++                *slash = 0;
++                if (SearchPathA( dir, name, ".hlp", MAX_PATH, resolved, NULL ))
++                {
++                    if (gt && strlen( resolved ) + strlen( gt ) < sizeof(resolved))
++                        strcat( resolved, gt );
++                    lpHelpFile = resolved;
++                }
++            }
++        }
++    }
+ 
+     /* We might call WinExec() */
+     ReleaseThunkLock(&mutex_count);
+diff --git a/dlls/user32/winhelp.c b/dlls/user32/winhelp.c
+index b689cff..9df5f9e 100644
+--- a/dlls/user32/winhelp.c
++++ b/dlls/user32/winhelp.c
+@@ -77,6 +77,32 @@ BOOL WINAPI WinHelpA( HWND hWnd, LPCSTR lpHelpFile, UINT wCommand, ULONG_PTR dwD
+     int                 size, dsize, nlen;
+     WINHELP*            lpwh;
+     LRESULT             ret;
++    char                resolved[MAX_PATH + 64];
++
++    if (lpHelpFile && lpHelpFile[0])
++    {
++        const char *gt = strchr( lpHelpFile, '>' );
++        size_t flen = gt ? (size_t)(gt - lpHelpFile) : strlen( lpHelpFile );
++        if (flen > 0 && flen < MAX_PATH && !memchr( lpHelpFile, '\\', flen ) &&
++            !memchr( lpHelpFile, '/', flen ) && !memchr( lpHelpFile, ':', flen ))
++        {
++            char name[MAX_PATH], dir[MAX_PATH], *slash;
++            memcpy( name, lpHelpFile, flen );
++            name[flen] = 0;
++            if (!SearchPathA( NULL, name, ".hlp", sizeof(resolved), resolved, NULL ) &&
++                GetModuleFileNameA( NULL, dir, sizeof(dir) ) &&
++                (slash = strrchr( dir, '\\' )))
++            {
++                *slash = 0;
++                if (SearchPathA( dir, name, ".hlp", MAX_PATH, resolved, NULL ))
++                {
++                    if (gt && strlen( resolved ) + strlen( gt ) < sizeof(resolved))
++                        strcat( resolved, gt );
++                    lpHelpFile = resolved;
++                }
++            }
++        }
++    }
+ 
+     hDest = FindWindowA("MS_WINHELP", NULL);
+     if (!hDest) 

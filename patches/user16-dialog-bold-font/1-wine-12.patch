@@ -1,0 +1,13 @@
+diff --git a/dlls/user.exe16/dialog.c b/dlls/user.exe16/dialog.c
+index 2b6731e..5a42a75 100644
+--- a/dlls/user.exe16/dialog.c
++++ b/dlls/user.exe16/dialog.c
+@@ -351,7 +351,7 @@ static HWND DIALOG_CreateIndirect16( HINSTANCE16 hInst, LPCVOID dlgTemplate,
+         int pixels;
+         dc = GetDC(0);
+         pixels = MulDiv(template.pointSize, GetDeviceCaps(dc , LOGPIXELSY), 72);
+-        hUserFont = CreateFontA( -pixels, 0, 0, 0, FW_DONTCARE,
++        hUserFont = CreateFontA( -pixels, 0, 0, 0, FW_BOLD,
+                                  FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0,
+                                  PROOF_QUALITY, FF_DONTCARE, template.faceName );
+         if (hUserFont)

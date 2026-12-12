@@ -1,0 +1,17 @@
+diff --git a/dlls/user.exe16/message.c b/dlls/user.exe16/message.c
+index a8531f2..74033f8 100644
+--- a/dlls/user.exe16/message.c
++++ b/dlls/user.exe16/message.c
+@@ -1197,8 +1197,10 @@ LRESULT WINPROC_CallProc32ATo16( winproc_callback16_t callback, HWND hwnd, UINT
+     case WM_CTLCOLORDLG:
+     case WM_CTLCOLORSCROLLBAR:
+     case WM_CTLCOLORSTATIC:
+-        ret = callback( HWND_16(hwnd), WM_CTLCOLOR, wParam,
+-                        MAKELPARAM( (HWND16)lParam, msg - WM_CTLCOLORMSGBOX ), result, arg );
++        ret = callback( HWND_16(hwnd), WM_CTLCOLOR, HDC_16(wParam),
++                        MAKELPARAM( HWND_16(lParam), msg - WM_CTLCOLORMSGBOX ), result, arg );
++        *result = (LRESULT)HBRUSH_32( LOWORD(*result) );
++        ret = (LRESULT)HBRUSH_32( LOWORD(ret) );
+         break;
+     case WM_MENUSELECT:
+         if(HIWORD(wParam) & MF_POPUP)

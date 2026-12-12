@@ -1,0 +1,768 @@
+diff --git a/programs/winhlp32/hlpfile.c b/programs/winhlp32/hlpfile.c
+index 4fb6853..dfbb72e 100644
+--- a/programs/winhlp32/hlpfile.c
++++ b/programs/winhlp32/hlpfile.c
+@@ -1852,6 +1852,127 @@ done:
+     return HLPFILE_RtfAddControl(rd, "}");
+ }
+ 
++/******************************************************************
++ *		HLPFILE_ExtractPageText
++ *
++ * Extracts plain text from all paragraphs of a topic page for search.
++ */
++char *HLPFILE_ExtractPageText(HLPFILE_PAGE *page)
++{
++    HLPFILE    *hlpfile;
++    BYTE       *buf, *end;
++    DWORD       ref;
++    unsigned    index, old_index = -1, offset, count = 0;
++    char       *out = NULL;
++    size_t      out_len = 0, out_cap = 0;
++
++    if (!page || !page->file) return NULL;
++    hlpfile = page->file;
++    ref = page->reference;
++
++    do
++    {
++        if (hlpfile->version <= 16)
++        {
++            index  = (ref - 0x0C) / hlpfile->dsize;
++            offset = (ref - 0x0C) % hlpfile->dsize;
++        }
++        else
++        {
++            index  = (ref - 0x0C) >> 14;
++            offset = (ref - 0x0C) & 0x3FFF;
++        }
++
++        if (hlpfile->version <= 16 && index != old_index && old_index != -1)
++        {
++            ref -= 12;
++            offset -= 12;
++        }
++
++        if (index >= hlpfile->topic_maplen) break;
++        buf = hlpfile->topic_map[index] + offset;
++        if (buf + 0x15 >= hlpfile->topic_end) break;
++        end = min(buf + GET_UINT(buf, 0), hlpfile->topic_end);
++        if (index != old_index) old_index = index;
++
++        switch (buf[0x14])
++        {
++        case HLP_TOPICHDR:
++            if (count++) goto done;
++            break;
++        case HLP_DISPLAY30:
++        case HLP_DISPLAY:
++        case HLP_TABLE:
++            if (buf + 0x19 <= end)
++            {
++                unsigned blocksize = GET_UINT(buf, 0);
++                unsigned size = GET_UINT(buf, 0x4);
++                unsigned datalen = GET_UINT(buf, 0x10);
++                if (datalen <= blocksize && buf + datalen <= end && size > 0)
++                {
++                    char *text = calloc(1, size);
++                    if (text)
++                    {
++                        unsigned i;
++                        if (size > blocksize - datalen)
++                        {
++                            if (hlpfile->hasPhrases)
++                                HLPFILE_Uncompress2(hlpfile, buf + datalen, end, (BYTE*)text, (BYTE*)text + size);
++                            else if (hlpfile->hasPhrases40)
++                                HLPFILE_Uncompress3(hlpfile, text, text + size, buf + datalen, end);
++                            else
++                            {
++                                size = (unsigned)(end - (buf + datalen));
++                                memcpy(text, buf + datalen, size);
++                            }
++                        }
++                        else
++                        {
++                            if (buf + datalen + size > end) size = (unsigned)(end - (buf + datalen));
++                            memcpy(text, buf + datalen, size);
++                        }
++
++                        if (out_len + size + 2 > out_cap)
++                        {
++                            size_t new_cap = max(out_cap * 2, out_len + size + 256);
++                            char *p = realloc(out, new_cap);
++                            if (!p) { free(text); free(out); return NULL; }
++                            out = p;
++                            out_cap = new_cap;
++                        }
++                        if (out_len && out[out_len - 1] != ' ') out[out_len++] = ' ';
++                        for (i = 0; i < size; i++)
++                        {
++                            unsigned char ch = (unsigned char)text[i];
++                            out[out_len++] = (ch >= 0x20) ? (char)ch : ' ';
++                        }
++                        free(text);
++                    }
++                }
++            }
++            break;
++        }
++
++        if (hlpfile->version <= 16)
++        {
++            unsigned step = GET_UINT(buf, 0xc);
++            if (!step) break;
++            ref += step;
++        }
++        else
++        {
++            DWORD next_ref = GET_UINT(buf, 0xc);
++            if (next_ref == ref) break;
++            ref = next_ref;
++        }
++    } while (ref != 0xffffffff);
++
++done:
++    if (!out) return strdup("");
++    out[out_len] = '\0';
++    return out;
++}
++
+ /******************************************************************
+  *		HLPFILE_ReadFont
+  *
+@@ -2206,9 +2327,11 @@ static BOOL HLPFILE_GetKeywords(HLPFILE *hlpfile)
+     hlpfile->kwdata = malloc(clen);
+     if (!hlpfile->kwdata)
+     {
+-        free(hlpfile->kwdata);
++        free(hlpfile->kwbtree);
++        hlpfile->kwbtree = NULL;
+         return FALSE;
+     }
++    hlpfile->kwdata_size = clen;
+     memcpy(hlpfile->kwdata, cbuf, clen);
+ 
+     return TRUE;
+diff --git a/programs/winhlp32/hlpfile.h b/programs/winhlp32/hlpfile.h
+index 55ef681..8bf6c88 100644
+--- a/programs/winhlp32/hlpfile.h
++++ b/programs/winhlp32/hlpfile.h
+@@ -108,6 +108,7 @@ typedef struct tagHlpFileFile
+     BYTE*                       Context;
+     BYTE*                       kwbtree;
+     BYTE*                       kwdata;
++    unsigned                    kwdata_size;
+     unsigned                    wMapLen;
+     HLPFILE_MAP*                Map;
+     unsigned                    wTOMapLen;
+@@ -202,6 +203,7 @@ struct RtfData {
+ 
+ BOOL          HLPFILE_BrowsePage(HLPFILE_PAGE*, struct RtfData* rd,
+                                  unsigned font_scale, unsigned relative);
++char*         HLPFILE_ExtractPageText(HLPFILE_PAGE* page);
+ 
+ #define HLP_DISPLAY30 0x01     /* version 3.0 displayable information */
+ #define HLP_TOPICHDR  0x02     /* topic header information */
+diff --git a/programs/winhlp32/winhelp.c b/programs/winhlp32/winhelp.c
+index 304231d..0100128 100644
+--- a/programs/winhlp32/winhelp.c
++++ b/programs/winhlp32/winhelp.c
+@@ -23,6 +23,7 @@
+  */
+ 
+ #include <assert.h>
++#include <ctype.h>
+ #include <stdio.h>
+ #include <string.h>
+ #include <stdarg.h>
+@@ -1192,85 +1193,229 @@ static LRESULT CALLBACK WINHELP_HistoryWndProc(HWND hWnd, UINT msg, WPARAM wPara
+     return DefWindowProcA(hWnd, msg, wParam, lParam);
+ }
+ 
++struct index_data
++{
++    HLPFILE*    hlpfile;
++    BOOL        jump;
++    ULONG       offset;
++};
++
++struct index_state
++{
++    struct index_data *id;
++    BYTE **entries;
++    size_t count;
++    size_t cap;
++};
++
+ /**************************************************************************
+  * cb_KWBTree
+  *
+  * HLPFILE_BPTreeCallback enumeration function for '|KWBTREE' internal file.
+- *
+  */
+ static void cb_KWBTree(void *p, void **next, void *cookie)
+ {
+-    HWND hListWnd = cookie;
+-    int count;
+-
+-    WINE_TRACE("Adding %s to search list\n", debugstr_a((char *)p));
+-    SendMessageA(hListWnd, LB_INSERTSTRING, -1, (LPARAM)p);
+-    count = SendMessageW(hListWnd, LB_GETCOUNT, 0, 0);
+-    SendMessageW(hListWnd, LB_SETITEMDATA, count-1, (LPARAM)p);
++    struct index_state *st = cookie;
++    if (st->count == st->cap)
++    {
++        size_t ncap = st->cap ? st->cap * 2 : 256;
++        BYTE **n = realloc(st->entries, ncap * sizeof(*n));
++        if (!n)
++        {
++            *next = (char*)p + strlen((char*)p) + 7;
++            return;
++        }
++        st->entries = n;
++        st->cap = ncap;
++    }
++    st->entries[st->count++] = p;
+     *next = (char*)p + strlen((char*)p) + 7;
+ }
+ 
+-struct index_data
++static BOOL ascii_starts_with_ci(const char *s, const char *prefix)
+ {
+-    HLPFILE*    hlpfile;
+-    BOOL        jump;
+-    ULONG       offset;
+-};
++    while (*prefix)
++    {
++        if (tolower((unsigned char)*s) != tolower((unsigned char)*prefix)) return FALSE;
++        s++;
++        prefix++;
++    }
++    return TRUE;
++}
++
++static BOOL ascii_contains_ci(const char *s, const char *needle)
++{
++    size_t nlen = strlen(needle);
++    if (!nlen) return TRUE;
++    for (; *s; s++)
++    {
++        if (ascii_starts_with_ci(s, needle)) return TRUE;
++    }
++    return FALSE;
++}
++
++static void index_populate_topics(HWND hWnd, struct index_state *st)
++{
++    HWND hKwList = GetDlgItem(hWnd, IDC_INDEXLIST);
++    HWND hTopicList = GetDlgItem(hWnd, IDC_INDEXTOPICS);
++    int sel = SendMessageW(hKwList, LB_GETCURSEL, 0, 0);
++
++    SendMessageW(hTopicList, WM_SETREDRAW, FALSE, 0);
++    SendMessageW(hTopicList, LB_RESETCONTENT, 0, 0);
++    if (sel != LB_ERR && st->id->hlpfile->kwdata)
++    {
++        const BYTE *p = (const BYTE*)SendMessageW(hKwList, LB_GETITEMDATA, sel, 0);
++        if (p)
++        {
++            size_t slen = strlen((const char *)p);
++            unsigned short count = (unsigned short)(p[slen + 1] | (p[slen + 2] << 8));
++            unsigned kw_off = (unsigned)p[slen + 3] | ((unsigned)p[slen + 4] << 8) |
++                              ((unsigned)p[slen + 5] << 16) | ((unsigned)p[slen + 6] << 24);
++            unsigned short i;
++            for (i = 0; i < count; i++)
++            {
++                unsigned pos = 9 + kw_off + (unsigned)i * 4;
++                unsigned topic_off;
++                ULONG rel = 0;
++                HLPFILE_PAGE *page;
++                const char *title;
++                int idx;
++
++                if (pos + 4 > st->id->hlpfile->kwdata_size) break;
++                topic_off = (unsigned)st->id->hlpfile->kwdata[pos] |
++                            ((unsigned)st->id->hlpfile->kwdata[pos + 1] << 8) |
++                            ((unsigned)st->id->hlpfile->kwdata[pos + 2] << 16) |
++                            ((unsigned)st->id->hlpfile->kwdata[pos + 3] << 24);
++                if (topic_off == 0xFFFFFFFF) continue;
++                page = HLPFILE_PageByOffset(st->id->hlpfile, topic_off, &rel);
++                title = (page && page->lpszTitle && page->lpszTitle[0]) ? page->lpszTitle : (const char *)p;
++                idx = SendMessageA(hTopicList, LB_ADDSTRING, 0, (LPARAM)title);
++                if (idx != LB_ERR)
++                    SendMessageW(hTopicList, LB_SETITEMDATA, idx, (LPARAM)topic_off);
++            }
++        }
++    }
++    if (SendMessageW(hTopicList, LB_GETCOUNT, 0, 0) > 0)
++        SendMessageW(hTopicList, LB_SETCURSEL, 0, 0);
++    SendMessageW(hTopicList, WM_SETREDRAW, TRUE, 0);
++    InvalidateRect(hTopicList, NULL, TRUE);
++}
++
++static void index_populate_keywords(HWND hWnd, struct index_state *st)
++{
++    HWND hKwList = GetDlgItem(hWnd, IDC_INDEXLIST);
++    char filter[128];
++    size_t i;
++    int added = 0;
++
++    GetDlgItemTextA(hWnd, IDC_INDEXFILTER, filter, sizeof(filter));
++    SendMessageW(hKwList, WM_SETREDRAW, FALSE, 0);
++    SendMessageW(hKwList, LB_RESETCONTENT, 0, 0);
++
++    for (i = 0; i < st->count; i++)
++    {
++        const char *kw = (const char *)st->entries[i];
++        if (!filter[0] || ascii_starts_with_ci(kw, filter))
++        {
++            int idx = SendMessageA(hKwList, LB_INSERTSTRING, -1, (LPARAM)kw);
++            if (idx != LB_ERR)
++            {
++                SendMessageW(hKwList, LB_SETITEMDATA, idx, (LPARAM)st->entries[i]);
++                added++;
++            }
++        }
++    }
++    if (filter[0])
++    {
++        for (i = 0; i < st->count; i++)
++        {
++            const char *kw = (const char *)st->entries[i];
++            if (!ascii_starts_with_ci(kw, filter) && ascii_contains_ci(kw, filter))
++            {
++                int idx = SendMessageA(hKwList, LB_INSERTSTRING, -1, (LPARAM)kw);
++                if (idx != LB_ERR)
++                {
++                    SendMessageW(hKwList, LB_SETITEMDATA, idx, (LPARAM)st->entries[i]);
++                    added++;
++                }
++            }
++        }
++    }
++    if (added > 0) SendMessageW(hKwList, LB_SETCURSEL, 0, 0);
++    SendMessageW(hKwList, WM_SETREDRAW, TRUE, 0);
++    InvalidateRect(hKwList, NULL, TRUE);
++    index_populate_topics(hWnd, st);
++}
+ 
+ /**************************************************************************
+  * WINHELP_IndexDlgProc
+- *
+  */
+ static INT_PTR CALLBACK WINHELP_IndexDlgProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
+ {
+-    static struct index_data* id;
+-    int sel;
++    struct index_state *st = (struct index_state *)GetWindowLongPtrW(hWnd, DWLP_USER);
+ 
+     switch (msg)
+     {
+     case WM_INITDIALOG:
+-        id = (struct index_data*)((PROPSHEETPAGEA*)lParam)->lParam;
+-        HLPFILE_BPTreeEnum(id->hlpfile->kwbtree, cb_KWBTree,
+-                           GetDlgItem(hWnd, IDC_INDEXLIST));
+-        id->jump = FALSE;
+-        id->offset = 1;
++        st = calloc(1, sizeof(*st));
++        if (!st) return FALSE;
++        st->id = (struct index_data*)((PROPSHEETPAGEA*)lParam)->lParam;
++        SetWindowLongPtrW(hWnd, DWLP_USER, (LONG_PTR)st);
++        if (st->id->hlpfile->kwbtree)
++        {
++            HLPFILE_BPTreeEnum(st->id->hlpfile->kwbtree, cb_KWBTree, st);
++            index_populate_keywords(hWnd, st);
++        }
++        else
++        {
++            EnableWindow(GetDlgItem(hWnd, IDC_INDEXFILTER), FALSE);
++            EnableWindow(GetDlgItem(hWnd, IDC_INDEXLIST), FALSE);
++            EnableWindow(GetDlgItem(hWnd, IDC_INDEXTOPICS), FALSE);
++        }
+         return TRUE;
+     case WM_COMMAND:
+-        switch (HIWORD(wParam))
++        if (!st) break;
++        switch (LOWORD(wParam))
+         {
+-        case LBN_DBLCLK:
+-            if (LOWORD(wParam) == IDC_INDEXLIST)
++        case IDC_INDEXFILTER:
++            if (HIWORD(wParam) == EN_CHANGE)
++                index_populate_keywords(hWnd, st);
++            break;
++        case IDC_INDEXLIST:
++            if (HIWORD(wParam) == LBN_SELCHANGE)
++                index_populate_topics(hWnd, st);
++            else if (HIWORD(wParam) == LBN_DBLCLK)
++                SendMessageW(GetParent(hWnd), PSM_PRESSBUTTON, PSBTN_OK, 0);
++            break;
++        case IDC_INDEXTOPICS:
++            if (HIWORD(wParam) == LBN_DBLCLK)
+                 SendMessageW(GetParent(hWnd), PSM_PRESSBUTTON, PSBTN_OK, 0);
+             break;
+         }
+         break;
+     case WM_NOTIFY:
+-	switch (((NMHDR*)lParam)->code)
+-	{
+-	case PSN_APPLY:
+-            sel = SendDlgItemMessageW(hWnd, IDC_INDEXLIST, LB_GETCURSEL, 0, 0);
+-            if (sel != LB_ERR)
++        switch (((NMHDR*)lParam)->code)
++        {
++        case PSN_SETACTIVE:
++            if (st && st->id->hlpfile->kwbtree)
++                PostMessageW(hWnd, WM_NEXTDLGCTL, (WPARAM)GetDlgItem(hWnd, IDC_INDEXFILTER), TRUE);
++            return FALSE;
++        case PSN_APPLY:
++            if ((HWND)SendMessageW(GetParent(hWnd), PSM_GETCURRENTPAGEHWND, 0, 0) != hWnd)
+             {
+-                BYTE *p;
+-                int count;
+-
+-                p = (BYTE*)SendDlgItemMessageW(hWnd, IDC_INDEXLIST, LB_GETITEMDATA, sel, 0);
+-                count = *(short*)((char *)p + strlen((char *)p) + 1);
+-                if (count > 1)
+-                {
+-                    MessageBoxA(hWnd, "count > 1 not supported yet", "Error", MB_OK | MB_ICONSTOP);
+-                    SetWindowLongPtrW(hWnd, DWLP_MSGRESULT, PSNRET_INVALID);
+-                    return TRUE;
+-                }
+-                id->offset = *(ULONG*)((char *)p + strlen((char *)p) + 3);
+-                id->offset = *(long*)(id->hlpfile->kwdata + id->offset + 9);
+-                if (id->offset == 0xFFFFFFFF)
++                SetWindowLongPtrW(hWnd, DWLP_MSGRESULT, PSNRET_NOERROR);
++                return TRUE;
++            }
++            if (st)
++            {
++                int sel = SendDlgItemMessageW(hWnd, IDC_INDEXTOPICS, LB_GETCURSEL, 0, 0);
++                if (sel == LB_ERR)
+                 {
+-                    MessageBoxA(hWnd, "macro keywords not supported yet", "Error", MB_OK | MB_ICONSTOP);
+                     SetWindowLongPtrW(hWnd, DWLP_MSGRESULT, PSNRET_INVALID);
+                     return TRUE;
+                 }
+-                id->jump = TRUE;
++                st->id->offset = (ULONG)SendDlgItemMessageW(hWnd, IDC_INDEXTOPICS, LB_GETITEMDATA, sel, 0);
++                st->id->jump = TRUE;
+                 SetWindowLongPtrW(hWnd, DWLP_MSGRESULT, PSNRET_NOERROR);
+             }
+             return TRUE;
+@@ -1278,32 +1423,246 @@ static INT_PTR CALLBACK WINHELP_IndexDlgProc(HWND hWnd, UINT msg, WPARAM wParam,
+             return FALSE;
+         }
+         break;
++    case WM_DESTROY:
++        if (st)
++        {
++            free(st->entries);
++            free(st);
++            SetWindowLongPtrW(hWnd, DWLP_USER, 0);
++        }
++        break;
+     default:
+         break;
+     }
+     return FALSE;
+ }
+ 
++struct search_topic
++{
++    HLPFILE_PAGE *page;
++    char         *title_words;
++    char         *body_words;
++    int           hits;
++    BOOL          in_title;
++};
++
++struct search_state
++{
++    struct index_data   *id;
++    struct search_topic *topics;
++    size_t               count;
++};
++
++/* Normalizes text into space-delimited lowercase alphanumeric words (" word1 word2 "). */
++static char *tokenize_words(const char *src)
++{
++    size_t len = src ? strlen(src) : 0;
++    char *dst = malloc(len + 3);
++    size_t out = 0;
++    BOOL in_word = FALSE;
++
++    if (!dst) return NULL;
++    if (src)
++    {
++        for (; *src; src++)
++        {
++            unsigned char ch = (unsigned char)*src;
++            if (isalnum(ch))
++            {
++                if (!in_word) { dst[out++] = ' '; in_word = TRUE; }
++                dst[out++] = (char)tolower(ch);
++            }
++            else in_word = FALSE;
++        }
++    }
++    dst[out++] = ' ';
++    dst[out] = '\0';
++    return dst;
++}
++
++static int count_word_prefix(const char *haystack, const char *word, size_t wlen)
++{
++    int count = 0;
++    const char *p = haystack;
++    if (!p || !wlen) return 0;
++    while ((p = strchr(p, ' ')) != NULL)
++    {
++        if (!strncmp(p, word, wlen)) count++;
++        p++;
++    }
++    return count;
++}
++
++static int __cdecl compare_search_topics(const void *a, const void *b)
++{
++    const struct search_topic *x = *(const struct search_topic *const *)a;
++    const struct search_topic *y = *(const struct search_topic *const *)b;
++    if (x->in_title != y->in_title) return y->in_title - x->in_title;
++    if (x->hits != y->hits) return y->hits - x->hits;
++    return lstrcmpiA(x->page->lpszTitle, y->page->lpszTitle);
++}
++
++static void search_update_results(HWND hWnd, struct search_state *st)
++{
++    HWND hList = GetDlgItem(hWnd, IDC_SEARCHLIST);
++    char query[256], count_buf[64];
++    char *qwords;
++    struct search_topic **matches = NULL;
++    size_t i, mcount = 0;
++
++    GetDlgItemTextA(hWnd, IDC_SEARCHQUERY, query, sizeof(query));
++    qwords = tokenize_words(query);
++    if (!qwords) return;
++
++    if (st->count)
++        matches = malloc(st->count * sizeof(*matches));
++
++    if (matches)
++    {
++        for (i = 0; i < st->count; i++)
++        {
++            struct search_topic *t = &st->topics[i];
++            const char *w = qwords;
++            BOOL ok = TRUE;
++            t->hits = 0;
++            t->in_title = TRUE;
++
++            while (*w)
++            {
++                const char *next;
++                int th, bh;
++                while (*w == ' ' && w[1] == ' ') w++;
++                if (w[0] == ' ' && !w[1]) break;
++                for (next = w + 1; *next && *next != ' '; next++);
++                th = count_word_prefix(t->title_words, w, (size_t)(next - w));
++                bh = count_word_prefix(t->body_words, w, (size_t)(next - w));
++                if (!th && !bh) { ok = FALSE; break; }
++                t->hits += th + bh;
++                if (!th) t->in_title = FALSE;
++                w = next;
++            }
++            if (ok) matches[mcount++] = t;
++        }
++        qsort(matches, mcount, sizeof(*matches), compare_search_topics);
++    }
++
++    SendMessageW(hList, WM_SETREDRAW, FALSE, 0);
++    SendMessageW(hList, LB_RESETCONTENT, 0, 0);
++    for (i = 0; i < mcount; i++)
++    {
++        int idx = SendMessageA(hList, LB_ADDSTRING, 0, (LPARAM)matches[i]->page->lpszTitle);
++        if (idx != LB_ERR)
++            SendMessageW(hList, LB_SETITEMDATA, idx, (LPARAM)matches[i]->page->offset);
++    }
++    if (mcount > 0) SendMessageW(hList, LB_SETCURSEL, 0, 0);
++    SendMessageW(hList, WM_SETREDRAW, TRUE, 0);
++    InvalidateRect(hList, NULL, TRUE);
++
++    if (qwords[1] == '\0')
++        sprintf(count_buf, "%u topics:", (unsigned)mcount);
++    else if (mcount == 1)
++        strcpy(count_buf, "1 topic found:");
++    else
++        sprintf(count_buf, "%u topics found:", (unsigned)mcount);
++    SetDlgItemTextA(hWnd, IDC_SEARCHCOUNT, count_buf);
++
++    free(matches);
++    free(qwords);
++}
++
+ /**************************************************************************
+  * WINHELP_SearchDlgProc
+- *
+  */
+ static INT_PTR CALLBACK WINHELP_SearchDlgProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
+ {
++    struct search_state *st = (struct search_state *)GetWindowLongPtrW(hWnd, DWLP_USER);
++
+     switch (msg)
+     {
+     case WM_INITDIALOG:
++    {
++        HLPFILE_PAGE *page;
++        size_t total = 0;
++
++        st = calloc(1, sizeof(*st));
++        if (!st) return FALSE;
++        st->id = (struct index_data*)((PROPSHEETPAGEA*)lParam)->lParam;
++        SetWindowLongPtrW(hWnd, DWLP_USER, (LONG_PTR)st);
++
++        for (page = st->id->hlpfile->first_page; page; page = page->next)
++            if (page->lpszTitle && page->lpszTitle[0]) total++;
++
++        if (total)
++        {
++            st->topics = calloc(total, sizeof(*st->topics));
++            if (st->topics)
++            {
++                for (page = st->id->hlpfile->first_page; page; page = page->next)
++                {
++                    char *raw;
++                    if (!page->lpszTitle || !page->lpszTitle[0]) continue;
++                    st->topics[st->count].page = page;
++                    st->topics[st->count].title_words = tokenize_words(page->lpszTitle);
++                    raw = HLPFILE_ExtractPageText(page);
++                    st->topics[st->count].body_words = tokenize_words(raw);
++                    free(raw);
++                    st->count++;
++                }
++            }
++        }
++        search_update_results(hWnd, st);
+         return TRUE;
++    }
++    case WM_COMMAND:
++        if (!st) break;
++        if (LOWORD(wParam) == IDC_SEARCHQUERY && HIWORD(wParam) == EN_CHANGE)
++            search_update_results(hWnd, st);
++        else if (LOWORD(wParam) == IDC_SEARCHLIST && HIWORD(wParam) == LBN_DBLCLK)
++            SendMessageW(GetParent(hWnd), PSM_PRESSBUTTON, PSBTN_OK, 0);
++        break;
+     case WM_NOTIFY:
+-	switch (((NMHDR*)lParam)->code)
+-	{
+-	case PSN_APPLY:
+-            SetWindowLongPtrW(hWnd, DWLP_MSGRESULT, PSNRET_NOERROR);
++        switch (((NMHDR*)lParam)->code)
++        {
++        case PSN_SETACTIVE:
++            PostMessageW(hWnd, WM_NEXTDLGCTL, (WPARAM)GetDlgItem(hWnd, IDC_SEARCHQUERY), TRUE);
++            return FALSE;
++        case PSN_APPLY:
++            if ((HWND)SendMessageW(GetParent(hWnd), PSM_GETCURRENTPAGEHWND, 0, 0) != hWnd)
++            {
++                SetWindowLongPtrW(hWnd, DWLP_MSGRESULT, PSNRET_NOERROR);
++                return TRUE;
++            }
++            if (st)
++            {
++                int sel = SendDlgItemMessageW(hWnd, IDC_SEARCHLIST, LB_GETCURSEL, 0, 0);
++                if (sel == LB_ERR)
++                {
++                    SetWindowLongPtrW(hWnd, DWLP_MSGRESULT, PSNRET_INVALID);
++                    return TRUE;
++                }
++                st->id->offset = (ULONG)SendDlgItemMessageW(hWnd, IDC_SEARCHLIST, LB_GETITEMDATA, sel, 0);
++                st->id->jump = TRUE;
++                SetWindowLongPtrW(hWnd, DWLP_MSGRESULT, PSNRET_NOERROR);
++            }
+             return TRUE;
+         default:
+             return FALSE;
+         }
+         break;
++    case WM_DESTROY:
++        if (st)
++        {
++            size_t i;
++            for (i = 0; i < st->count; i++)
++            {
++                free(st->topics[i].title_words);
++                free(st->topics[i].body_words);
++            }
++            free(st->topics);
++            free(st);
++            SetWindowLongPtrW(hWnd, DWLP_USER, 0);
++        }
++        break;
+     default:
+         break;
+     }
+@@ -1551,10 +1910,7 @@ BOOL WINHELP_CreateIndexWindow(BOOL is_search)
+         return FALSE;
+ 
+     if (id.hlpfile->kwbtree == NULL)
+-    {
+-        WINE_TRACE("No index provided\n");
+-        return FALSE;
+-    }
++        is_search = TRUE;
+ 
+     InitCommonControls();
+ 
+diff --git a/programs/winhlp32/winhelp_res.h b/programs/winhlp32/winhelp_res.h
+index 5bf97aa..c06fa49 100644
+--- a/programs/winhlp32/winhelp_res.h
++++ b/programs/winhlp32/winhelp_res.h
+@@ -50,5 +50,10 @@
+ #define IDD_INDEX               0x150
+ #define IDC_INDEXLIST           0x151
+ #define IDD_SEARCH              0x152
++#define IDC_INDEXFILTER         0x153
++#define IDC_INDEXTOPICS         0x154
++#define IDC_SEARCHQUERY         0x155
++#define IDC_SEARCHLIST          0x156
++#define IDC_SEARCHCOUNT         0x157
+ 
+ #define IDI_WINHELP             0xF00
+diff --git a/programs/winhlp32/winhlp32.rc b/programs/winhlp32/winhlp32.rc
+index ac50c6a..c946107 100644
+--- a/programs/winhlp32/winhlp32.rc
++++ b/programs/winhlp32/winhlp32.rc
+@@ -93,20 +93,28 @@ STID_NO_RICHEDIT	"Cannot find a richedit implementation... Aborting"
+ STID_PSH_INDEX,		"Help topics: "
+ }
+ 
+-IDD_INDEX DIALOG 0, 0, 200, 190
++IDD_INDEX DIALOG 0, 0, 240, 200
+ STYLE DS_MODALFRAME | WS_CAPTION | WS_SYSMENU
+ FONT 8, "MS Shell Dlg"
+ CAPTION "Index"
+ {
+-    LISTBOX IDC_INDEXLIST, 10, 10, 180, 150, LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_BORDER
++    LTEXT    "&1. Type the first few letters of the word you're looking for:", -1, 8, 6, 224, 10
++    EDITTEXT IDC_INDEXFILTER, 8, 18, 224, 14, ES_AUTOHSCROLL | WS_TABSTOP
++    LTEXT    "&2. Click the index entry you want, and then click OK:", -1, 8, 36, 224, 10
++    LISTBOX  IDC_INDEXLIST, 8, 48, 224, 82, LBS_NOINTEGRALHEIGHT | LBS_NOTIFY | WS_VSCROLL | WS_BORDER | WS_TABSTOP
++    LTEXT    "&3. Topics for the selected entry:", -1, 8, 134, 224, 10
++    LISTBOX  IDC_INDEXTOPICS, 8, 146, 224, 46, LBS_NOINTEGRALHEIGHT | LBS_NOTIFY | WS_VSCROLL | WS_BORDER | WS_TABSTOP
+ }
+ 
+-IDD_SEARCH DIALOG 0, 0, 200, 190
++IDD_SEARCH DIALOG 0, 0, 240, 200
+ STYLE DS_MODALFRAME | WS_CAPTION | WS_SYSMENU
+ FONT 8, "MS Shell Dlg"
+ CAPTION "Search"
+ {
+-    LTEXT  "Not yet implemented", -1, 10, 10, 180, 150
++    LTEXT    "&1. Type the word(s) you want to find:", -1, 8, 6, 224, 10
++    EDITTEXT IDC_SEARCHQUERY, 8, 18, 224, 14, ES_AUTOHSCROLL | WS_TABSTOP
++    LTEXT    "", IDC_SEARCHCOUNT, 8, 36, 224, 10
++    LISTBOX  IDC_SEARCHLIST, 8, 48, 224, 144, LBS_NOINTEGRALHEIGHT | LBS_NOTIFY | WS_VSCROLL | WS_BORDER | WS_TABSTOP
+ }
+ 
+ LANGUAGE LANG_NEUTRAL, SUBLANG_NEUTRAL
