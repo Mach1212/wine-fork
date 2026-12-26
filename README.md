@@ -29,8 +29,9 @@ Stars! session image and automatically rolls new builds out to Stars! pods.
   (preserving owned popups above their owner via `swp_owner_popups`) and bring a disabled window's
   modal popup to the front when the disabled owner is clicked.
 - `patches/winex11-unmanaged-zorder/`: Preserve Win32 Z-order for unmanaged (virtual desktop)
-  windows when restacking or focusing, and do not suppress repeat raises when an earlier raise was
-  a no-op. Keeps owned reports, topmost windows, popup menus, and drop-down lists in front.
+  windows when restacking or focusing, do not suppress repeat raises when an earlier raise was a
+  no-op, and do not raise a window in Win32 Z-order because X11 exposed it. Keeps owned reports,
+  topmost windows, popup menus, drop-down lists, and the next page of a wizard in front.
 - `patches/win32u-mono-glyph-metrics/`: Measure text with FreeType's monochrome hinting target
   when font smoothing is off (`GGO_BITMAP`), so text wrapping matches unsmoothed rendering.
 - `patches/winhelp-bring-to-front/`: Restore and raise an already-open `winhlp32` window (and any

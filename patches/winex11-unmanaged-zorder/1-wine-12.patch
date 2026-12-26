@@ -1,5 +1,5 @@
 diff --git a/dlls/winex11.drv/event.c b/dlls/winex11.drv/event.c
-index bac8b4a..9d263eb 100644
+index bac8b4a..1bee1e1 100644
 --- a/dlls/winex11.drv/event.c
 +++ b/dlls/winex11.drv/event.c
 @@ -478,8 +478,17 @@ static void set_input_focus( struct x11drv_win_data *data )
@@ -22,6 +22,36 @@ index bac8b4a..9d263eb 100644
  
      if (data->embedder)
          xembed_request_focus( data->display, data->embedder, timestamp );
+@@ -864,16 +873,21 @@ static BOOL X11DRV_Expose( HWND hwnd, XEvent *xev )
+ 
+     if (event->window != root_window)
+     {
+-        abs_rect = rect;
+-        OffsetRect( &abs_rect, data->rects.client.left, data->rects.client.top );
+-
+-        SERVER_START_REQ( update_window_zorder )
++        /* only a window manager restacks windows behind our back, the X11 order of unmanaged
++         * windows follows the Win32 one and an expose may be older than its last change */
++        if (data->managed)
+         {
+-            req->window      = wine_server_user_handle( hwnd );
+-            req->rect        = wine_server_rectangle( abs_rect );
+-            wine_server_call( req );
++            abs_rect = rect;
++            OffsetRect( &abs_rect, data->rects.client.left, data->rects.client.top );
++
++            SERVER_START_REQ( update_window_zorder )
++            {
++                req->window      = wine_server_user_handle( hwnd );
++                req->rect        = wine_server_rectangle( abs_rect );
++                wine_server_call( req );
++            }
++            SERVER_END_REQ;
+         }
+-        SERVER_END_REQ;
+     }
+     else flags &= ~RDW_ALLCHILDREN;
+ 
 diff --git a/dlls/winex11.drv/window.c b/dlls/winex11.drv/window.c
 index 1411401..00f9984 100644
 --- a/dlls/winex11.drv/window.c
